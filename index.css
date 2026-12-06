@@ -21,7 +21,7 @@
 }
 
 .animate-dock-bounce {
-  animation: macos-dock-bounce 0.72s both;
+  animation: macos-dock-bounce 0.56s both;
   will-change: transform;
 }
 

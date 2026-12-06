@@ -17,8 +17,8 @@ interface WindowProps {
   onUpdatePosition: (id: string, pos: Position) => void;
 }
 
-const OPEN_DURATION = 520;
-const CLOSE_DURATION = 480;
+const OPEN_DURATION = 380;
+const CLOSE_DURATION = 350;
 const DOCK_HALF_WIDTH = 24;
 
 const easeOutQuad = (t: number): number => 1 - (1 - t) * (1 - t);

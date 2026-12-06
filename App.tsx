@@ -58,7 +58,7 @@ const App: React.FC = () => {
     setBouncingAppIds((prev) => (prev.includes(appId) ? prev : [...prev, appId]));
     setTimeout(() => {
       setBouncingAppIds((prev) => prev.filter((id) => id !== appId));
-    }, 750);
+    }, 580);
   }, []);
 
   const handleFocusWindow = useCallback(
