@@ -147,9 +147,13 @@ const App: React.FC = () => {
     [windows, nextZIndex, captureDockAnchor, handleFocusWindow, triggerDockBounce]
   );
 
-  // Start close animation
+  // Start trapezoid Genie close animation directly into the app's Dock icon
   const handleCloseWindow = useCallback(
     (id: string) => {
+      const target = windows.find((w) => w.id === id);
+      if (target) {
+        captureDockAnchor(target.appId);
+      }
       setWindows((prev) =>
         prev.map((w) => (w.id === id ? { ...w, status: 'closing' } : w))
       );
@@ -157,7 +161,7 @@ const App: React.FC = () => {
         setActiveWindowId(null);
       }
     },
-    [activeWindowId]
+    [windows, activeWindowId, captureDockAnchor]
   );
 
   // Remove window after close animation finishes

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, ReactNode } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, ReactNode } from 'react';
 import { X, Minus, Maximize2 } from 'lucide-react';
 import { WindowState, Position } from '../types';
 
@@ -17,7 +17,70 @@ interface WindowProps {
   onUpdatePosition: (id: string, pos: Position) => void;
 }
 
-type VisualPhase = 'from-dock' | 'open' | 'closing' | 'to-dock' | 'minimized';
+const OPEN_DURATION = 520;
+const CLOSE_DURATION = 480;
+const DOCK_HALF_WIDTH = 24;
+
+const easeOutQuad = (t: number): number => 1 - (1 - t) * (1 - t);
+const easeInOutSine = (t: number): number => 0.5 * (1 - Math.cos(Math.PI * t));
+const smoothstep = (edge0: number, edge1: number, x: number): number => {
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+};
+
+/**
+ * Exact 2D projective homography (CSS matrix3d) mapping rectangle (0,0)-(W,H)
+ * to any convex trapezoid (x0,y0), (x1,y1), (x2,y2), (x3,y3) with zero cropping.
+ */
+const computeTrapezoidMatrix3d = (
+  w: number,
+  h: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  x3: number,
+  y3: number
+): string => {
+  const dx1 = x1 - x2;
+  const dy1 = y1 - y2;
+  const dx2 = x3 - x2;
+  const dy2 = y3 - y2;
+  const sx = x0 - x1 + x2 - x3;
+  const sy = y0 - y1 + y2 - y3;
+  const det = dx1 * dy2 - dx2 * dy1;
+
+  if (Math.abs(det) < 1e-6 || w < 1 || h < 1) {
+    return 'none';
+  }
+
+  const g = (sx * dy2 - dx2 * sy) / det;
+  const hv = (dx1 * sy - sx * dy1) / det;
+
+  const a = x1 - x0 + g * x1;
+  const b = x3 - x0 + hv * x3;
+  const c = x0;
+  const d = y1 - y0 + g * y1;
+  const e = y3 - y0 + hv * y3;
+  const f = y0;
+
+  const A = a / w;
+  const B = b / h;
+  const C = c;
+  const D = d / w;
+  const E = e / h;
+  const F = f;
+  const G = g / w;
+  const H = hv / h;
+
+  return `matrix3d(${A.toFixed(6)}, ${D.toFixed(6)}, 0, ${G.toFixed(
+    8
+  )}, ${B.toFixed(6)}, ${E.toFixed(6)}, 0, ${H.toFixed(
+    8
+  )}, 0, 0, 1, 0, ${C.toFixed(3)}, ${F.toFixed(3)}, 0, 1)`;
+};
 
 const Window: React.FC<WindowProps> = ({
   window: win,
@@ -35,16 +98,25 @@ const Window: React.FC<WindowProps> = ({
 }) => {
   const [isDragging, setIsDragging] = useState(false);
   const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 });
-  const [phase, setPhase] = useState<VisualPhase>(
-    win.status === 'opening' ? 'from-dock' : 'open'
-  );
-  const [enableMotion, setEnableMotion] = useState(false);
   const [isBoundsAnimating, setIsBoundsAnimating] = useState(false);
 
-  const windowRef = useRef<HTMLDivElement>(null);
+  const outerRef = useRef<HTMLDivElement>(null);
+  const rafRef = useRef<number | null>(null);
   const prevMaximizedRef = useRef(win.isMaximized);
 
-  // Animate bounds smoothly only when toggling maximize/restore
+  const geomRef = useRef({
+    pos: win.position,
+    size: win.size,
+    anchor: dockAnchor,
+    isActive,
+  });
+  geomRef.current = {
+    pos: win.position,
+    size: win.size,
+    anchor: dockAnchor,
+    isActive,
+  };
+
   useEffect(() => {
     if (prevMaximizedRef.current !== win.isMaximized) {
       prevMaximizedRef.current = win.isMaximized;
@@ -54,67 +126,170 @@ const Window: React.FC<WindowProps> = ({
     }
   }, [win.isMaximized]);
 
-  // Drive authentic macOS open / close / minimize / restore animation lifecycles
-  useEffect(() => {
-    let raf1: number | null = null;
-    let raf2: number | null = null;
-    let timer: ReturnType<typeof setTimeout> | null = null;
+  const applyTrapezoidFrame = useCallback((u: number) => {
+    const outer = outerRef.current;
+    if (!outer) return;
 
-    if (win.status === 'opening') {
-      setEnableMotion(false);
-      setPhase('from-dock');
-      raf1 = requestAnimationFrame(() => {
-        raf2 = requestAnimationFrame(() => {
-          setEnableMotion(true);
-          setPhase('open');
-        });
-      });
-      timer = setTimeout(() => {
-        onAnimationSettled(win.id);
-      }, 360);
-    } else if (win.status === 'restoring') {
-      setEnableMotion(false);
-      setPhase('to-dock');
-      raf1 = requestAnimationFrame(() => {
-        raf2 = requestAnimationFrame(() => {
-          setEnableMotion(true);
-          setPhase('open');
-        });
-      });
-      timer = setTimeout(() => {
-        onAnimationSettled(win.id);
-      }, 380);
-    } else if (win.status === 'closing') {
-      setEnableMotion(true);
-      setPhase('closing');
-      timer = setTimeout(() => {
-        onCloseComplete(win.id);
-      }, 210);
-    } else if (win.status === 'minimizing') {
-      setEnableMotion(true);
-      setPhase('to-dock');
-      timer = setTimeout(() => {
-        setPhase('minimized');
-        onMinimizeComplete(win.id);
-      }, 390);
-    } else if (win.status === 'minimized') {
-      setEnableMotion(false);
-      setPhase('minimized');
-    } else if (win.status === 'open') {
-      setPhase('open');
+    const { pos, size, anchor, isActive: active } = geomRef.current;
+    const w = size.width;
+    const h = size.height;
+
+    if (u <= 0.0005) {
+      outer.style.transform = 'none';
+      outer.style.opacity = active ? '1' : '0.96';
+      outer.style.visibility = 'visible';
+      outer.style.pointerEvents = 'auto';
+      return;
     }
 
-    return () => {
-      if (raf1 !== null) cancelAnimationFrame(raf1);
-      if (raf2 !== null) cancelAnimationFrame(raf2);
-      if (timer !== null) clearTimeout(timer);
+    const anchorX = anchor ? anchor.x : window.innerWidth / 2;
+    const anchorY = anchor ? anchor.y : window.innerHeight - 38;
+
+    // Dock icon coordinates in window-local space (relative to top-left of window)
+    const relDockX = anchorX - pos.x;
+    const relDockY = anchorY - pos.y;
+    const dockLeft = relDockX - DOCK_HALF_WIDTH;
+    const dockRight = relDockX + DOCK_HALF_WIDTH;
+
+    // Bottom edge leads inward & downward ahead of top edge to form a true uncropped trapezoid
+    // while height shrinks monotonically into the Dock (never rubber-stretching taller).
+    const bottomX = 1 - Math.pow(1 - u, 2.6);
+    const topX = Math.pow(u, 2.2);
+    const bottomYProgress = 1 - Math.pow(1 - u, 1.8);
+    const topYProgress = Math.pow(u, 1.35);
+
+    const targetTopY = relDockY - 6;
+    const targetBottomY = relDockY + 2;
+
+    const yTop = targetTopY * topYProgress;
+    const yBottomRaw = h + (targetBottomY - h) * bottomYProgress;
+    const yBottom = Math.max(yTop + 6, yBottomRaw);
+
+    const xTopLeft = dockLeft * topX;
+    const xTopRight = w + (dockRight - w) * topX;
+    const xBottomLeft = dockLeft * bottomX;
+    const xBottomRight = w + (dockRight - w) * bottomX;
+
+    const matrix = computeTrapezoidMatrix3d(
+      w,
+      h,
+      xTopLeft,
+      yTop,
+      xTopRight,
+      yTop,
+      xBottomRight,
+      yBottom,
+      xBottomLeft,
+      yBottom
+    );
+
+    const opacity = 1 - smoothstep(0.82, 1.0, u);
+
+    outer.style.visibility = u >= 0.999 ? 'hidden' : 'visible';
+    outer.style.pointerEvents = 'none';
+    outer.style.opacity = opacity.toFixed(3);
+    outer.style.transform = matrix;
+  }, []);
+
+  useLayoutEffect(() => {
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+
+    const prefersReducedMotion = window.matchMedia(
+      '(prefers-reduced-motion: reduce)'
+    ).matches;
+
+    if (win.status === 'open') {
+      applyTrapezoidFrame(0);
+      return;
+    }
+
+    if (win.status === 'minimized') {
+      applyTrapezoidFrame(1);
+      return;
+    }
+
+    const isExpanding = win.status === 'opening' || win.status === 'restoring';
+    const isCollapsing = win.status === 'closing' || win.status === 'minimizing';
+
+    if (!isExpanding && !isCollapsing) return;
+
+    if (prefersReducedMotion) {
+      if (isExpanding) {
+        applyTrapezoidFrame(0);
+        onAnimationSettled(win.id);
+      } else if (win.status === 'closing') {
+        onCloseComplete(win.id);
+      } else {
+        applyTrapezoidFrame(1);
+        onMinimizeComplete(win.id);
+      }
+      return;
+    }
+
+    applyTrapezoidFrame(isExpanding ? 1 : 0);
+
+    const duration = isExpanding ? OPEN_DURATION : CLOSE_DURATION;
+    let startTime: number | null = null;
+
+    const step = (now: number) => {
+      if (startTime === null) startTime = now;
+      const rawT = Math.min(1, (now - startTime) / duration);
+
+      const u = isExpanding
+        ? 1 - easeOutQuad(rawT)
+        : easeInOutSine(rawT);
+
+      applyTrapezoidFrame(u);
+
+      if (rawT < 1) {
+        rafRef.current = requestAnimationFrame(step);
+      } else {
+        rafRef.current = null;
+        if (isExpanding) {
+          applyTrapezoidFrame(0);
+          onAnimationSettled(win.id);
+        } else if (win.status === 'closing') {
+          onCloseComplete(win.id);
+        } else if (win.status === 'minimizing') {
+          applyTrapezoidFrame(1);
+          onMinimizeComplete(win.id);
+        }
+      }
     };
-  }, [win.status, win.id, onAnimationSettled, onCloseComplete, onMinimizeComplete]);
+
+    rafRef.current = requestAnimationFrame(step);
+
+    return () => {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    };
+  }, [
+    win.status,
+    win.id,
+    applyTrapezoidFrame,
+    onAnimationSettled,
+    onCloseComplete,
+    onMinimizeComplete,
+  ]);
+
+  useEffect(() => {
+    if (win.status === 'open' && outerRef.current) {
+      outerRef.current.style.opacity = isActive ? '1' : '0.96';
+    }
+  }, [isActive, win.status]);
 
   const handleMouseDown = (e: React.MouseEvent) => {
     if (win.status !== 'open') return;
     onFocus(win.id);
-    if ((e.target as HTMLElement).closest('.window-header') && !(e.target as HTMLElement).closest('button')) {
+    if (
+      (e.target as HTMLElement).closest('.window-header') &&
+      !(e.target as HTMLElement).closest('button')
+    ) {
       setIsDragging(true);
       setIsBoundsAnimating(false);
       setDragOffset({
@@ -148,88 +323,15 @@ const Window: React.FC<WindowProps> = ({
     };
   }, [isDragging, dragOffset, win.id, onUpdatePosition]);
 
-  // Compute exact vector from window center to its Dock icon center
-  const winCenterX = win.position.x + win.size.width / 2;
-  const winCenterY = win.position.y + win.size.height / 2;
-  const anchorX = dockAnchor ? dockAnchor.x : window.innerWidth / 2;
-  const anchorY = dockAnchor ? dockAnchor.y : window.innerHeight - 40;
-  const dx = anchorX - winCenterX;
-  const dy = anchorY - winCenterY;
-
-  // Determine transform, opacity, filter, and transition curves per lifecycle phase
-  let transform = 'translate3d(0, 0, 0) scale(1)';
-  let opacity = isActive ? 1 : 0.96;
-  let filter = 'blur(0px)';
-  let transition = 'none';
-  let visibility: React.CSSProperties['visibility'] = 'visible';
-  let pointerEvents: React.CSSProperties['pointerEvents'] = 'auto';
-
-  if (phase === 'from-dock') {
-    transform = `translate3d(${dx}px, ${dy}px, 0) scale(0.16)`;
-    opacity = 0;
-    filter = 'blur(4px)';
-    pointerEvents = 'none';
-  } else if (phase === 'to-dock') {
-    transform = `perspective(1000px) translate3d(${dx}px, ${dy}px, 0) scaleX(0.13) scaleY(0.06) rotateX(16deg)`;
-    opacity = 0;
-    filter = 'blur(2px)';
-    pointerEvents = 'none';
-  } else if (phase === 'minimized') {
-    transform = `perspective(1000px) translate3d(${dx}px, ${dy}px, 0) scaleX(0.13) scaleY(0.06) rotateX(16deg)`;
-    opacity = 0;
-    visibility = 'hidden';
-    pointerEvents = 'none';
-  } else if (phase === 'closing') {
-    transform = 'translate3d(0, 14px, 0) scale(0.86)';
-    opacity = 0;
-    filter = 'blur(2px)';
-    pointerEvents = 'none';
-  }
-
-  if (!isDragging) {
-    const parts: string[] = [];
-    if (enableMotion) {
-      if (win.status === 'closing') {
-        parts.push(
-          'transform 200ms cubic-bezier(0.4, 0, 1, 1)',
-          'opacity 180ms ease-in',
-          'filter 180ms ease-in'
-        );
-      } else if (win.status === 'minimizing') {
-        parts.push(
-          'transform 380ms cubic-bezier(0.42, 0, 0.2, 1)',
-          'opacity 280ms ease-in 70ms',
-          'filter 280ms ease-in'
-        );
-      } else if (win.status === 'opening' || win.status === 'restoring') {
-        parts.push(
-          'transform 350ms cubic-bezier(0.22, 1, 0.36, 1)',
-          'opacity 230ms ease-out',
-          'filter 240ms ease-out'
-        );
-      } else {
-        parts.push('opacity 160ms ease-out', 'box-shadow 180ms ease-out');
-      }
-    } else {
-      parts.push('box-shadow 180ms ease-out');
-    }
-
-    if (isBoundsAnimating) {
-      parts.push(
-        'left 280ms cubic-bezier(0.22, 1, 0.36, 1)',
-        'top 280ms cubic-bezier(0.22, 1, 0.36, 1)',
-        'width 280ms cubic-bezier(0.22, 1, 0.36, 1)',
-        'height 280ms cubic-bezier(0.22, 1, 0.36, 1)'
-      );
-    }
-
-    transition = parts.join(', ');
-  }
+  const boundsTransition =
+    !isDragging && isBoundsAnimating
+      ? 'left 280ms cubic-bezier(0.22, 1, 0.36, 1), top 280ms cubic-bezier(0.22, 1, 0.36, 1), width 280ms cubic-bezier(0.22, 1, 0.36, 1), height 280ms cubic-bezier(0.22, 1, 0.36, 1)'
+      : 'none';
 
   return (
     <div
-      ref={windowRef}
-      className={`absolute flex flex-col rounded-xl overflow-hidden border bg-white/85 backdrop-blur-2xl will-change-[transform,opacity] ${
+      ref={outerRef}
+      className={`absolute flex flex-col rounded-xl overflow-hidden border bg-white/85 backdrop-blur-2xl will-change-[transform,opacity] transition-shadow duration-200 ${
         isActive
           ? 'border-white/40 shadow-[0_28px_70px_rgba(0,0,0,0.38),0_0_0_0.5px_rgba(0,0,0,0.12)]'
           : 'border-white/25 shadow-[0_14px_38px_rgba(0,0,0,0.22),0_0_0_0.5px_rgba(0,0,0,0.08)]'
@@ -240,13 +342,8 @@ const Window: React.FC<WindowProps> = ({
         width: win.size.width,
         height: win.size.height,
         zIndex: win.zIndex,
-        transform,
-        opacity,
-        filter,
-        transition,
-        visibility,
-        pointerEvents,
-        transformOrigin: 'center center',
+        transformOrigin: '0 0',
+        transition: boundsTransition,
       }}
       onMouseDown={() => {
         if (win.status === 'open') onFocus(win.id);
