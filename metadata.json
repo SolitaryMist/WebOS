@@ -1,0 +1,6 @@
+{
+  "name": "WebOS - Gemini Edition",
+  "description": "A macOS-inspired web desktop environment featuring a Gemini-powered AI Assistant, functional window management, and utility apps.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
